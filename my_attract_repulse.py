@@ -287,7 +287,7 @@ def main(args=None):
 
     try:
         # Example movement: Go to x = 10.0, y = 1.0
-        my_attract_repulse.go_to(10.0, 1.0)
+        my_attract_repulse.go_to(8.0, 1.0)
 
     finally:
         my_attract_repulse.destroy_node()
