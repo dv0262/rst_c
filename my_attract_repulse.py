@@ -77,7 +77,6 @@ class MyAttractRepulse(Node):
         self.front_min = None
         self.right_min = None
         self.left_min = None
-        self.nearest_obstacle = None
         
 
     def callback_odom(self, msg):
@@ -121,15 +120,10 @@ class MyAttractRepulse(Node):
         left_min  = data.range_max
 
         # Iterate through each distance reading and calculate shifted angle
-        nearest_obstacle = None
         angle = data.angle_min
         for r in data.ranges:
             # Skip invalid readings
-            if (
-                not math.isfinite(r)
-                or r <= 0.0
-                or not data.range_min <= r <= data.range_max
-            ):
+            if r == 0.0 or r < data.range_min:
                 angle += data.angle_increment
                 continue
 
@@ -140,10 +134,6 @@ class MyAttractRepulse(Node):
             shifted_angle = angle
             # Normalize to ensure the angle is in [-π, π)
             shifted_angle = normalize_angle(shifted_angle)
-
-            # Keep track of the nearest obstacle overall
-            if nearest_obstacle is None or r < nearest_obstacle[0]:
-                nearest_obstacle = (r, shifted_angle)
 
             # Check which sector the shifted angle belongs to
             if front_min_angle <= shifted_angle <= front_max_angle:
@@ -165,8 +155,6 @@ class MyAttractRepulse(Node):
         self.front_min = front_min
         self.right_min = right_min
         self.left_min  = left_min
-        self.nearest_obstacle = nearest_obstacle
-
 
         ## Debug log
         #self.get_logger().info(
@@ -197,58 +185,88 @@ class MyAttractRepulse(Node):
         
         return yaw
         
-    def go_to(self, x_target, y_target, kp_linear=1, kp_rotation=1):
-        """Turn toward the combined force, then drive forward."""
-        threshold = 1.0
-        eta = 0.30
-
+    def go_to(self, x_target, y_target, kp_linear = 1, kp_rotation = 1):
+        """
+        Use P control.
+        First, rotate to correct angle.
+        Then, move forward.
+        Avoid if obstacle.
+        
+        Parameters:
+            x_target, y_target: Target position
+            kp_linear, kp_rotation: P control
+        """
         twist_msg = TwistStamped()
+        twist_msg.header.stamp = self.get_clock().now().to_msg()
         twist_msg.header.frame_id = 'odom'
-
-        while rclpy.ok():
-            rclpy.spin_once(self, timeout_sec=0.1)
-
-            dx = x_target - self.x
-            dy = y_target - self.y
-            error_linear = math.hypot(dx, dy)
-
-            if error_linear <= 0.10:
-                break
-
-            if self.front_min is None:
-                continue
-
-            # Attractive force toward the goal.
-            force_x = dx / error_linear
-            force_y = dy / error_linear
-
-            # Add repulsion from the nearest obstacle.
-            if self.nearest_obstacle is not None:
-                distance, bearing = self.nearest_obstacle
-                if distance < threshold:
-                    obstacle_angle = self.yaw + bearing
-                    repulsion = (1.0 / distance - 1.0 / threshold) ** 2
-                    force_x -= eta * repulsion * math.cos(obstacle_angle)
-                    force_y -= eta * repulsion * math.sin(obstacle_angle)
-
-            if math.hypot(force_x, force_y) < 1e-6:
-                self.stop()
-                continue
-
-            target_angle = math.atan2(force_y, force_x)
-            error_rotation = normalize_angle(target_angle - self.yaw)
-
-            if abs(error_rotation) > 0.01:
+        
+        # Record the starting position and orientation
+        x0 = self.x
+        y0 = self.y
+        yaw0 = self.yaw
+        
+        # Go to target
+        while np.sqrt((x_target - self.x)**2 + (y_target - self.y)**2) > 0.1: # 0.1 error tolerance
+        
+            threshold = 1.0 # minimum distance to obstacle
+            
+            # Rotate first
+            target_angle = math.atan2((y_target - self.y),( x_target - self.x))
+            while abs(target_angle - self.yaw) > 0.01: # 0.01 error tolerance (less than 1 degree)
+                error_rotation = target_angle - self.yaw
                 twist_msg.twist.linear.x = 0.0
-                twist_msg.twist.angular.z = kp_rotation * error_rotation
-            else:
-                twist_msg.twist.linear.x = kp_linear * error_linear
+                twist_msg.twist.linear.y = 0.0
+                twist_msg.twist.linear.z = 0.0
+                twist_msg.twist.angular.x = 0.0
+                twist_msg.twist.angular.y = 0.0
+                twist_msg.twist.angular.z = kp_rotation*error_rotation #negative is clockwise
+                # Publish the velocity command
+                self.cmd_vel_pub.publish(twist_msg)
+                # Process callbacks to update position from odometry
+                rclpy.spin_once(self, timeout_sec=0.1)
+            
+            if self.front_min is not None and self.front_min > threshold: # no obstacle
+                error_linear = np.sqrt((x_target - self.x)**2 + (y_target - self.y)**2)
+                twist_msg.twist.linear.x = kp_linear*error_linear # move towards target
+                twist_msg.twist.linear.y = 0.0
+                twist_msg.twist.linear.z = 0.0
+                twist_msg.twist.angular.x = 0.0
+                twist_msg.twist.angular.y = 0.0
                 twist_msg.twist.angular.z = 0.0
+                # Publish the velocity command
+                self.cmd_vel_pub.publish(twist_msg)
+                # Process callbacks to update position from odometry
+                rclpy.spin_once(self, timeout_sec=0.1)
+            
+            elif self.front_min is not None and self.front_min < threshold: # obstacle in front
+                end_time = self.get_clock().now() + Duration(seconds=2)
+                while self.get_clock().now() < end_time:
+                    twist_msg.twist.linear.x = 0.0
+                    twist_msg.twist.linear.y = 0.0
+                    twist_msg.twist.linear.z = 0.0
+                    twist_msg.twist.angular.x = 0.0
+                    twist_msg.twist.angular.y = 0.0
+                    twist_msg.twist.angular.z = 0.5 # rotate away from obstacle
+                    # Publish the velocity command
+                    self.cmd_vel_pub.publish(twist_msg)
+                    # Process callbacks to update position from odometry
+                    rclpy.spin_once(self, timeout_sec=0.1)
+                
+                end_time = self.get_clock().now() + Duration(seconds=2)
+                while self.get_clock().now() < end_time:
+                    twist_msg.twist.linear.x = 0.5 # move forward
+                    twist_msg.twist.linear.y = 0.0
+                    twist_msg.twist.linear.z = 0.0
+                    twist_msg.twist.angular.x = 0.0
+                    twist_msg.twist.angular.y = 0.0
+                    twist_msg.twist.angular.z = 0.0
+                    # Publish the velocity command
+                    self.cmd_vel_pub.publish(twist_msg)
+                    # Process callbacks to update position from odometry
+                    rclpy.spin_once(self, timeout_sec=0.1)
 
-            twist_msg.header.stamp = self.get_clock().now().to_msg()
-            self.cmd_vel_pub.publish(twist_msg)
-        if rclpy.ok():
-            self.stop()
+        # Stop when we've reached the target distance
+        self.stop()
     
     def stop(self):
         """Stop the robot by publishing zero velocities."""
@@ -269,7 +287,7 @@ def main(args=None):
 
     try:
         # Example movement: Go to x = 10.0, y = 1.0
-        my_attract_repulse.go_to(8.0, 1.0)
+        my_attract_repulse.go_to(10.0, 1.0)
 
     finally:
         my_attract_repulse.destroy_node()
@@ -277,4 +295,3 @@ def main(args=None):
 
 if __name__ == '__main__':
     main()
-
