@@ -83,7 +83,6 @@ class AttRep(Node):
         self.fr = None
         self.n = 5
         self.fc = None
-        self.nearest_obstacle = None # (distance, angle) of the closest LiDAR point
         
 
     def callback_odom(self, msg):
@@ -115,12 +114,12 @@ class AttRep(Node):
         """
 
         # Sector boundaries in the shifted coordinate system
-        front_min_angle = np.deg2rad(-15)   # -15°
-        front_max_angle = np.deg2rad(15)    # +15°
-        right_min_angle = -np.pi            # -180°
-        right_max_angle = np.deg2rad(-15)   # -15°
-        left_min_angle  = np.deg2rad(15)    # +15°
-        left_max_angle  = np.pi             # +180°
+        front_min_angle = np.deg2rad(-10)   # -15°
+        front_max_angle = np.deg2rad(10)    # +15°
+        right_min_angle = np.deg2rad(-135)            # -180°
+        right_max_angle = np.deg2rad(-30)   # -15°
+        left_min_angle  = np.deg2rad(30)    # +15°
+        left_max_angle  = np.deg2rad(135)             # +180°
 
         # Initialize minimum distances with sensor's maximum range
         front_min = data.range_max
@@ -128,11 +127,10 @@ class AttRep(Node):
         left_min  = data.range_max
 
         # Iterate through each distance reading and calculate shifted angle
-        nearest_obstacle = None
         angle = data.angle_min
         for r in data.ranges:
             # Skip invalid readings
-            if not math.isfinite(r) or r == 0.0 or r < data.range_min or r > data.range_max:
+            if r == 0.0 or r < data.range_min:
                 angle += data.angle_increment
                 continue
 
@@ -143,10 +141,6 @@ class AttRep(Node):
             shifted_angle = angle
             # Normalize to ensure the angle is in [-π, π)
             shifted_angle = normalize_angle(shifted_angle)
-
-            # Keep the closest reading of the whole scan (used for the repulsive force)
-            if nearest_obstacle is None or r < nearest_obstacle[0]:
-                nearest_obstacle = (r, shifted_angle)
 
             # Check which sector the shifted angle belongs to
             if front_min_angle <= shifted_angle <= front_max_angle:
@@ -168,13 +162,12 @@ class AttRep(Node):
         self.front_min = front_min
         self.right_min = right_min
         self.left_min  = left_min
-        self.nearest_obstacle = nearest_obstacle
 
         ## Debug log
-        #self.get_logger().info(f"1. Front: {front_min:.2f} m, Right: {right_min:.2f} m, Left: {left_min:.2f} m")
+        self.get_logger().info(f"1. Front: {front_min:.2f} m, Right: {right_min:.2f} m, Left: {left_min:.2f} m")
         
         # Second line of the debug log (Current coordinates of the robot in the plane)
-        #self.get_logger().info(f"2. X: {self.x}, Y: {self.y}, Yaw: {self.yaw}")
+        self.get_logger().info(f"2. X: {self.x}, Y: {self.y}, Yaw: {self.yaw}")
         
         # Third line of the debug log specifically for the "data" table, specifially the index for the list of ranges
         #self.get_logger().info(f"3. {data.ranges}")
@@ -211,7 +204,7 @@ class AttRep(Node):
         
         return yaw
         
-    def go_to(self, x_target, y_target, kp_linear = 2, kp_rotation = 2):
+    def go_to(self, x_target, y_target, kp_linear = 1.9, kp_rotation = 1.9):
         """
         Use P control.
         First, rotate to correct angle.
@@ -234,34 +227,32 @@ class AttRep(Node):
         while np.sqrt((x_target - self.x)**2 + (y_target - self.y)**2) > 0.1: # 0.1 error tolerance
         
             threshold = 1.0 # minimum distance to obstacle
-            step = 0.3 # distance to the temporary target [m]
             
             # Rotate first (Keep correct orientation of the robot towards the target)
-            target_angle = math.atan2((y_target - self.y),( x_target - self.x))
-            while abs(normalize_angle(target_angle - self.yaw)) > 0.01: # 0.01 error tolerance (less than 1 degree)
-                error_rotation = normalize_angle(target_angle - self.yaw)
-                twist_msg.twist.linear.x = 0.0
-                twist_msg.twist.linear.y = 0.0
-                twist_msg.twist.linear.z = 0.0
-                twist_msg.twist.angular.x = 0.0
-                twist_msg.twist.angular.y = 0.0
-                twist_msg.twist.angular.z = kp_rotation*error_rotation #negative is clockwise
-                # Publish the velocity command
-                self.cmd_vel_pub.publish(twist_msg)
-                # Process callbacks to update position from odometry
-                rclpy.spin_once(self, timeout_sec=0.1)
-                
-                # Sixth line of the debug log for the x, and y target of the robot
-                #self.get_logger().info(f"6. Target X: {x_target}, Target Y: {y_target}, Target angle: {target_angle}, Rotation corrective: {error_rotation}")
+            target_angle = math.atan2((y_target - self.y),(x_target - self.x))
+            while abs(target_angle - self.yaw) > 0.01: # 0.01 error tolerance (less than 1 degree)
+            	error_rotation = target_angle - self.yaw
+            	twist_msg.twist.linear.x = 0.0
+            	twist_msg.twist.linear.y = 0.0
+            	twist_msg.twist.linear.z = 0.0
+            	twist_msg.twist.angular.x = 0.0
+            	twist_msg.twist.angular.y = 0.0
+            	twist_msg.twist.angular.z = kp_rotation*error_rotation #negative is clockwise
+            	# Publish the velocity command
+            	self.cmd_vel_pub.publish(twist_msg)
+            	# Process callbacks to update position from odometry
+            	rclpy.spin_once(self, timeout_sec=0.1)
+            	# Sixth line of the debug log for the x, and y target of the robot
+            	self.get_logger().info(f"6. Target X: {x_target}, Target Y: {y_target}, Target angle: {target_angle}, Rotation corrective: {error_rotation}")
             
             # Move forward the robot when there is no obstacle for the "front" range scan
-            if self.nearest_obstacle is not None and self.nearest_obstacle[0] > threshold: # no obstacle
+            if self.front_min is not None and self.front_min > threshold: # no obstacle
             	# Repulsive force
             	self.fr = 0
             	# Resultant force
             	self.fc = self.fa + (self.n * self.fr)
             	error_linear = np.sqrt((x_target - self.x)**2 + (y_target - self.y)**2)
-            	twist_msg.twist.linear.x = min(kp_linear*error_linear, 0.5) # move towards target (max 0.5 m/s)
+            	twist_msg.twist.linear.x = kp_linear*error_linear # move towards target
             	twist_msg.twist.linear.y = 0.0
             	twist_msg.twist.linear.z = 0.0
             	twist_msg.twist.angular.x = 0.0
@@ -275,40 +266,98 @@ class AttRep(Node):
                 # Seventh line of the debug log for the linear error applied on forward movement of the robot
                 #self.get_logger().info(f"7. Linear Error: {error_linear}, Forward movement X: {twist_msg.twist.linear.x}")
                 
-            elif self.nearest_obstacle is not None and self.nearest_obstacle[0] <= threshold: # obstacle nearby
-                #end_time = self.get_clock().now() + Duration(seconds=2)
+            elif self.front_min is not None and self.front_min < threshold: # obstacle in front
                 # Repulsive force
-                distance, bearing = self.nearest_obstacle
-                self.fr = ((1/distance) - (1/threshold))**2
-                # Attractive force split into x and y (points at the goal)
-                fa_x = self.fa*math.cos(target_angle)
-                fa_y = self.fa*math.sin(target_angle)
-                # Repulsive force split into x and y (points away from the obstacle)
-                obstacle_angle = self.yaw + bearing # LiDAR angle is relative to the robot
-                fr_x = -self.fr*math.cos(obstacle_angle)
-                fr_y = -self.fr*math.sin(obstacle_angle)
-                # Small sideways push (towards the goal side) so the robot slides around
-                # an obstacle that is straight ahead instead of getting stuck in front of it
-                side_x, side_y = -fr_y, fr_x
-                if side_x*fa_x + side_y*fa_y < 0:
-                    side_x, side_y = -side_x, -side_y
-                fr_x = fr_x + 0.5*side_x
-                fr_y = fr_y + 0.5*side_y
-                # Resultant force: add the x and y parts
-                fc_x = fa_x + (self.n * fr_x)
-                fc_y = fa_y + (self.n * fr_y)
-                self.fc = math.hypot(fc_x, fc_y)
-                # Angle of the resultant force
-                newtarget_angle = math.atan2(fc_y, fc_x)
-                # Temporary target: a short step from the robot in the direction of the resultant force
-                x_target = self.x + math.cos(newtarget_angle)*step
-                y_target = self.y + math.sin(newtarget_angle)*step
+                self.fr = ((1/self.front_min) - (1/threshold))**2
+                # Resultant force
+                self.fc = self.fa + (self.n * self.fr)
+                # Calculate coordinates for the resultant vector force (P control)
+                # Obtain new target angle for P control that remains within the range from 0 to pi/2 (90 deg)
+                gn = ((math.pi/2) - target_angle)/2
+                newtarget_angle = gn + target_angle
+                # Calculate the x and y coordinates for the resultant force vector
+                x_target = math.cos(newtarget_angle)*self.fc
+                y_target = math.sin(newtarget_angle)*self.fc
+                # Robot takes the fastest path for avoiding obstacles
+                # Robot turns to the right if the obstacle is closer to its left side
+                if self.right_min > self.left_min:
+                	y_target *= -1
                 # With the new coordinates for the resultant force vector, calculate the target angle for the robot based on its current position
                 target_angle = math.atan2((y_target - self.y),(x_target - self.x))
+                # Prioritize a side depending of the direction that the robot turns
+                if y_target > 0:
+                	while abs(target_angle - self.yaw) > 0.01:
+                		error_rotation = target_angle - self.yaw
+                		twist_msg.twist.linear.x = 0.0
+                		twist_msg.twist.linear.y = 0.0
+                		twist_msg.twist.linear.z = 0.0
+                		twist_msg.twist.angular.x = 0.0
+                		twist_msg.twist.angular.y = 0.0
+                		twist_msg.twist.angular.z = kp_rotation*error_rotation
+                		self.cmd_vel_pub.publish(twist_msg)
+                		rclpy.spin_once(self, timeout_sec=0.1)
+                	while self.right_min < 1.0:
+                		end_time = self.get_clock().now() + Duration(seconds=0.6)
+                		while self.get_clock().now() < end_time:
+                			turn_magnitude = target_angle - self.yaw
+                			twist_msg.twist.linear.x = kp_linear*(1.0 + turn_magnitude - self.right_min)
+                			twist_msg.twist.linear.y = 0.0
+                			twist_msg.twist.linear.z = 0.0
+                			twist_msg.twist.angular.x = 0.0
+                			twist_msg.twist.angular.y = 0.0
+                			twist_msg.twist.angular.z = 0.0
+                			self.cmd_vel_pub.publish(twist_msg)
+                			rclpy.spin_once(self, timeout_sec=0.1)
+                		end_time = self.get_clock().now() + Duration(seconds=0.2)
+                		while self.get_clock().now() < end_time:
+                			turn_magnitude = target_angle - self.yaw
+                			twist_msg.twist.linear.x = 0.0
+                			twist_msg.twist.linear.y = 0.0
+                			twist_msg.twist.linear.z = 0.0
+                			twist_msg.twist.angular.x = 0.0
+                			twist_msg.twist.angular.y = 0.0
+                			twist_msg.twist.angular.z = -1*(kp_rotation*(1.0 + turn_magnitude - self.right_min))
+                			self.cmd_vel_pub.publish(twist_msg)
+                			rclpy.spin_once(self, timeout_sec=0.1)
+                elif y_target < 0:
+                	while abs(target_angle - self.yaw) > 0.01:
+                		error_rotation = target_angle - self.yaw
+                		twist_msg.twist.linear.x = 0.0
+                		twist_msg.twist.linear.y = 0.0
+                		twist_msg.twist.linear.z = 0.0
+                		twist_msg.twist.angular.x = 0.0
+                		twist_msg.twist.angular.y = 0.0
+                		twist_msg.twist.angular.z = kp_rotation*error_rotation
+                		self.cmd_vel_pub.publish(twist_msg)
+                		rclpy.spin_once(self, timeout_sec=0.1)
+                	while self.left_min < 1.0:
+                		end_time = self.get_clock().now() + Duration(seconds=0.6)
+                		while self.get_clock().now() < end_time:
+                			turn_magnitude = abs(target_angle) - abs(self.yaw)
+                			twist_msg.twist.linear.x = kp_linear*(1.0 + turn_magnitude - self.left_min)
+                			twist_msg.twist.linear.y = 0.0
+                			twist_msg.twist.linear.z = 0.0
+                			twist_msg.twist.angular.x = 0.0
+                			twist_msg.twist.angular.y = 0.0
+                			twist_msg.twist.angular.z = 0.0
+                			self.cmd_vel_pub.publish(twist_msg)
+                			rclpy.spin_once(self, timeout_sec=0.1)
+                		end_time = self.get_clock().now() + Duration(seconds=0.2)
+                		while self.get_clock().now() < end_time:
+                			turn_magnitude = abs(target_angle) - abs(self.yaw)
+                			twist_msg.twist.linear.x = 0.0
+                			twist_msg.twist.linear.y = 0.0
+                			twist_msg.twist.linear.z = 0.0
+                			twist_msg.twist.angular.x = 0.0
+                			twist_msg.twist.angular.y = 0.0
+                			twist_msg.twist.angular.z = kp_rotation*(1.0 + turn_magnitude - self.left_min)
+                			self.cmd_vel_pub.publish(twist_msg)
+                			rclpy.spin_once(self, timeout_sec=0.1)
                 # Repeat the "Go to target" while with the new coordinates towards the resulant force vector (P control)
-                while np.sqrt((x_target - self.x)**2 + (y_target - self.y)**2) > 0.1: # 0.1 error tolerance
-                	while abs(normalize_angle(target_angle - self.yaw)) > 0.01: # 0.01 error tolerance (less than 1 degree)
-                		error_rotation = normalize_angle(target_angle - self.yaw)
+                '''while self.yaw != target_angle: # 0.3 for the minimum proximity distance of the robot with an obstacle
+                	end_time = self.get_clock().now() + Duration(seconds=0.5)
+                	while self.get_clock().now() < end_time:
+                		error_rotation = target_angle - self.yaw
                 		twist_msg.twist.linear.x = 0.0
                 		twist_msg.twist.linear.y = 0.0
                 		twist_msg.twist.linear.z = 0.0
@@ -319,31 +368,10 @@ class AttRep(Node):
                 		self.cmd_vel_pub.publish(twist_msg)
                 		# Process callbacks to update position from odometry
                 		rclpy.spin_once(self, timeout_sec=0.1)
-                	error_linear = np.sqrt((x_target - self.x)**2 + (y_target - self.y)**2)
-                	twist_msg.twist.linear.x = min(kp_linear*error_linear, 0.5)	# Move forward (max 0.5 m/s)
-                	twist_msg.twist.linear.y = 0.0
-                	twist_msg.twist.linear.z = 0.0
-                	twist_msg.twist.angular.x = 0.0
-                	twist_msg.twist.angular.y = 0.0
-                	twist_msg.twist.angular.z = 0.0
-                	# Publish the velocity command
-                	self.cmd_vel_pub.publish(twist_msg)
-                	# Process callbacks to update postion from odometry
-                	rclpy.spin_once(self, timeout_sec=0.1)
-                	'''while self.get_clock().now() < end_time:
-                		twist_msg.twist.linear.x = 0.0
-                		twist_msg.twist.linear.y = 0.0
-                		twist_msg.twist.linear.z = 0.0
-                		twist_msg.twist.angular.x = 0.0
-                		twist_msg.twist.angular.y = 0.0
-                		twist_msg.twist.angular.z = target_angle
-                		# Publish the velocity command
-                		self.cmd_vel_pub.publish(twist_msg)
-                		# Process callbacks to update position from odometry
-                		rclpy.spin_once(self, timeout_sec=0.1)
-                	end_time = self.get_clock().now() + Duration(seconds=2)
+                	end_time = self.get_clock().now() + Duration(seconds=0.5)
                 	while self.get_clock().now() < end_time:
-                		twist_msg.twist.linear.x = 1.0 # move forward
+                		error_linear = np.sqrt((x_target - self.x)**2 + (y_target - self.y)**2)
+                		twist_msg.twist.linear.x = kp_linear*error_linear	# Move forward
                 		twist_msg.twist.linear.y = 0.0
                 		twist_msg.twist.linear.z = 0.0
                 		twist_msg.twist.angular.x = 0.0
@@ -351,10 +379,13 @@ class AttRep(Node):
                 		twist_msg.twist.angular.z = 0.0
                 		# Publish the velocity command
                 		self.cmd_vel_pub.publish(twist_msg)
-                		# Process callbacks to update position from odometry
+                		# Process callbacks to update postion from odometry
                 		rclpy.spin_once(self, timeout_sec=0.1)'''
-                	# Eight line of the debug log for the new coordinates of the robot
-                	self.get_logger().info(f"8. Target X: {x_target}, Target Y: {y_target}, Target angle: {target_angle}")
+                # Eight line of the debug log for the current target coordinates of the robot
+                self.get_logger().info(f"8. Target X: {x_target}, Target Y: {y_target}, Target angle: {target_angle}")
+                	
+                	# Ninth line of the debug log for the timer of the robot
+                	#self.get_logger().info(f"9. End time: {end_time}, Get clock: {self.get_clock().now()}, Duration: {Duration()}") 
                 # Resturn to the original coordinates of the robot once it has avoided the obstacle
                 x_target = x0
                 y_target = y0
@@ -388,6 +419,10 @@ def main(args=None):
     finally:
         attrep.destroy_node()
         rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()
+
 
 if __name__ == '__main__':
     main()
